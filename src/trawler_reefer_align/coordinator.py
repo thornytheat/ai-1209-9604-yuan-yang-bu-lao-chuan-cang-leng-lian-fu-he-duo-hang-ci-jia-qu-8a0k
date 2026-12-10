@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -23,6 +24,12 @@ from trawler_reefer_align.fleet_wal_store import (
     FleetWalLedger,
     RollbackResult,
 )
+from trawler_reefer_align.fleet_load_summary import (
+    FleetLoadSummarizer,
+    FleetLoadSummary,
+    HoldVerdict,
+    SummaryBoundaryConfig,
+)
 from trawler_reefer_align.hold_reconcile_bench import HoldReconcileBench
 from trawler_reefer_align.reefer_load_reduce import ReeferLoadReducer
 from trawler_reefer_align.voyage_hold_ingest import (
@@ -30,6 +37,23 @@ from trawler_reefer_align.voyage_hold_ingest import (
     RawHoldTelemetry,
     VoyageWindowPolicy,
 )
+
+
+def _compensated_verdicted_weight(verdicts: Iterable[HoldVerdict]) -> float:
+    """Sum fence-attenuated active hold weight, matching the ledger shard effective weight."""
+    total = 0.0
+    comp = 0.0
+    for verdict in verdicts:
+        if not verdict.is_active:
+            continue
+        val = verdict.weight * verdict.attenuation_factor
+        nxt = total + val
+        if abs(total) >= abs(val):
+            comp += (total - nxt) + val
+        else:
+            comp += (val - nxt) + total
+        total = nxt
+    return total + comp
 
 
 def load_defaults_config(config_path: str | Path | None = None) -> dict[str, Any]:
@@ -56,6 +80,7 @@ class FleetRegressionCoordinator:
         mask_cfg = cfg.get("mask", {})
         opt_cfg = cfg.get("optimizer", {})
         fence_cfg = cfg.get("fence", {})
+        summary_cfg = cfg.get("fleet_load_summary", {})
 
         self._ledger = FleetWalLedger(
             db_path=db_path,
@@ -91,6 +116,14 @@ class FleetRegressionCoordinator:
         active_ver = self._ledger.get_active_version()
         self._fence = BrineSpikeFence(active_version=active_ver.version_id, config=self._fence_cfg)
         self._bench = HoldReconcileBench()
+        self._summary_config = SummaryBoundaryConfig.from_mapping(summary_cfg)
+        self._summarizer = FleetLoadSummarizer(
+            config=self._summary_config,
+            ingestor=self._ingestor,
+            masker=self._masker,
+            reducer=self._reducer,
+            stepper=self._stepper,
+        )
         self._model_state = self._rebuild_state_for_version(active_ver)
 
     def close(self) -> None:
@@ -319,3 +352,66 @@ class FleetRegressionCoordinator:
             initial_state=self._stepper.initial_state(active_ver.version_id),
         )
         return report.to_dict()
+
+    @property
+    def summarizer(self) -> FleetLoadSummarizer:
+        """Expose the auditable fleet load summarizer."""
+        return self._summarizer
+
+    def build_fleet_load_summary(self, now_epoch: int | None = None) -> FleetLoadSummary:
+        """Replay ACTIVE ledger commits and produce a reviewable summary reconciled with the ledger.
+
+        The replay walks the exact ingest -> mask -> fence -> reduce -> step pipeline used by
+        commits, so retractions, rollbacks, and idempotent reruns leave a summary that matches
+        the ledger. Empty bays carry zero weight and anomalous holds never alter NORMAL baselines.
+        """
+        active_ver = self._ledger.get_active_version()
+        profile = self._to_profile(active_ver)
+        commits = self._ledger.list_active_commits(active_ver.version_id)
+
+        def _build() -> tuple[Any, ...]:
+            artifacts, verdicts, _atten, deduped = self._summarizer.replay_ledger_commits(
+                commits,
+                calibration=profile,
+                fence=self._fence,
+                policy=self._default_policy,
+            )
+            fleet_rollup, voyage_rollups, vessel_rollups = self._summarizer.build_rollups(verdicts)
+            boundaries = self._summarizer.derive_boundaries(deduped)
+            gross_weight = fleet_rollup.gross_cargo_tons
+            effective_weight = _compensated_verdicted_weight(verdicts)
+            reconciliation = self._summarizer.reconcile(
+                rule_version=active_ver.version_id,
+                lock_rev=active_ver.lock_rev,
+                commits=commits,
+                artifacts=artifacts,
+                gross_cargo_weight=gross_weight,
+                replayed_effective_weight=effective_weight,
+            )
+            digest = self._summarizer.compute_digest(active_ver.version_id, verdicts)
+            return verdicts, fleet_rollup, voyage_rollups, vessel_rollups, boundaries, reconciliation, digest
+
+        (
+            verdicts,
+            fleet_rollup,
+            voyage_rollups,
+            vessel_rollups,
+            boundaries,
+            reconciliation,
+            digest,
+        ), usage = self._summarizer.measure(_build)
+
+        return FleetLoadSummary(
+            rule_version=active_ver.version_id,
+            lock_rev=active_ver.lock_rev,
+            generated_at_epoch=int(time.time()) if now_epoch is None else int(now_epoch),
+            boundary_config=self._summary_config.to_dict(),
+            boundaries=boundaries,
+            fleet_rollup=fleet_rollup,
+            voyage_rollups=voyage_rollups,
+            vessel_rollups=vessel_rollups,
+            verdicts=verdicts,
+            reconciliation=reconciliation,
+            resource_usage=usage,
+            summary_digest=digest,
+        )

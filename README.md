@@ -17,10 +17,27 @@ PYTHONPATH=src pytest -q
 PYTHONPATH=src python3 -m trawler_reefer_align.cli demo
 PYTHONPATH=src python3 -m trawler_reefer_align.cli bench --items 400
 PYTHONPATH=src python3 -m trawler_reefer_align.cli fault-replay
+PYTHONPATH=src python3 -m trawler_reefer_align.cli load-summary
 
 # 3. Start local stdlib HTTP API server
 PYTHONPATH=src python3 -m trawler_reefer_align.cli serve --host 0.0.0.0 --port 8000
 ```
+
+## 船队负荷汇总与台账对账（fleet_load_summary）
+
+从现有遥测接入与 SQLite WAL 台账入口交付**可复核的船队负荷汇总**：
+
+- **空舱不占权重**：`EMPTY`/`PORT_STANDBY`/填充位/缺测哨兵槽位权重严格为零，追加任意垃圾空舱不改变基准统计与摘要指纹。
+- **系统定边界、留证据**：按航次用中位数 + 稳健 MAD（一致性系数 1.4826）对 `target_kw`/盐水温度/载重三维算稳健 z 分；`|z| > strict_z(3.5)` 越界。刚开舱样本（`CHILL` 且舱内活跃序位 ≤ 2）仅在 `|z| ≤ grace_z(6.0)` 时给 `WARMUP_GRACE`，越 grace 线或非开舱样本一律 `QUARANTINED`；化霜温升超门限独立扣留。每条裁决带边界值、z 分与原因，全量进审计输出。
+- **异常不改写正常舱结论**：基准均值/方差/载重仅由 `NORMAL` 舱计算；`WARMUP_GRACE` 与 `QUARANTINED` 单独计重并保留在隔离清单，不进入基准。
+- **重跑/撤回/回滚后仍与台账一致**：摘要重放走与提交完全相同的 ingest→mask→fence→reduce→step 管线，逐提交比对 shard 摘要、计数与权重；幂等重放不改变指纹，撤回与版本回滚后按 ACTIVE 集合重建，对账差异逐条命名。
+- **防护成本不突破现网上限**：`tracemalloc` 与计时包裹整段构建，默认上限 400 ms / 8192 KiB（400 帧实测约 84 ms / 1258 KiB），超限抛 `ResourceBudgetExceededError`（HTTP 509）。
+
+```bash
+PYTHONPATH=src python3 -m trawler_reefer_align.cli load-summary
+curl -fsS http://127.0.0.1:8000/api/fleet/load-summary
+```
+
 
 ## 核心能力
 
@@ -44,8 +61,9 @@ src/trawler_reefer_align/
   compressor_decay_step/   # 压缩机占空比梯度累积、范数裁剪与衰减步进
   brine_spike_fence/       # 化霜浪涌门限、异常舱位衰减与版本隔离栅栏
   fleet_wal_store/         # SQLite WAL 标定台账、幂等提交、撤回与回滚
+  fleet_load_summary/      # 稳健异常边界、开舱宽限裁决、船队汇总与台账对账
   hold_reconcile_bench/    # 多模式等价性校验与 O(N) 内存吞吐基准
-tests/                     # 8 个独立单元测试套件
+tests/                     # 9 个独立单元测试套件
 config/defaults.json       # 默认配置与标定基线
 docs/SPEC.md               # 契约与接口规范
 docs/DESIGN.md             # 架构设计与数值稳定性说明
@@ -60,6 +78,7 @@ docs/DESIGN.md             # 架构设计与数值稳定性说明
 - `POST /api/calibration/rollback`：回滚至历史标定版本并隔离旧版本残留状态
 - `GET /api/calibration/state`：查询当前活跃标定版本、锁修订号与回归权重向量
 - `GET /api/reconcile/parity`：执行单条/微批/全批/乱序分片等价性校验并返回误差上界
+- `GET /api/fleet/load-summary`：重放 ACTIVE 台账提交，输出带异常裁决、边界证据与对账结果的船队负荷汇总（资源超限时返回 509）
 
 ## Optional Docker Compose Deployment
 

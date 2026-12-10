@@ -26,6 +26,19 @@
     "surge_huber_delta": 3.5,
     "attenuation_factor": 0.25
   },
+  "fleet_load_summary": {
+    "strict_z": 3.5,
+    "grace_z": 6.0,
+    "warmup_statuses": ["CHILL"],
+    "warmup_max_active_rank": 2,
+    "min_voyage_sample_size": 5,
+    "mad_floor": 1e-9,
+    "mad_consistency": 1.4826,
+    "defrost_delta_threshold": 12.0,
+    "time_budget_ms": 400.0,
+    "memory_budget_kib": 8192.0,
+    "weight_rel_tolerance": 1e-9
+  },
   "calibration_defaults": {
     "version": "cal-v1",
     "brine_offset_c": -60.0,

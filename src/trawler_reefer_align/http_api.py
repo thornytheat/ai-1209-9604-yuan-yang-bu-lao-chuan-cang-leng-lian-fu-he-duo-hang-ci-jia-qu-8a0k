@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from trawler_reefer_align.coordinator import FleetRegressionCoordinator
+from trawler_reefer_align.fleet_load_summary import ResourceBudgetExceededError
 from trawler_reefer_align.fleet_wal_store import (
     LedgerError,
     OptimisticLockConflictError,
@@ -25,6 +26,7 @@ ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "List registered HTTP endpoints"},
     {"method": "GET", "path": "/api/calibration/state", "summary": "Active calibration and model state"},
     {"method": "GET", "path": "/api/reconcile/parity", "summary": "Four-mode shard parity check"},
+    {"method": "GET", "path": "/api/fleet/load-summary", "summary": "Auditable fleet load summary reconciled with the WAL ledger"},
     {"method": "POST", "path": "/api/voyages/commit", "summary": "Commit voyage hold telemetry shard"},
     {"method": "POST", "path": "/api/voyages/retract", "summary": "Retract late or faulty voyage shard"},
     {"method": "POST", "path": "/api/calibration/rollback", "summary": "Roll back calibration rule version"},
@@ -74,6 +76,13 @@ class ReeferHttpRouter:
 
         if upper_method == "GET" and path == "/api/reconcile/parity":
             return 200, self._coord.run_parity_check(item_count=80)
+
+        if upper_method == "GET" and path == "/api/fleet/load-summary":
+            try:
+                summary = self._coord.build_fleet_load_summary()
+            except ResourceBudgetExceededError as exc:
+                return 509, {"error": "resource_budget_exceeded", "detail": str(exc)}
+            return 200, summary.to_dict()
 
         if upper_method == "POST" and path == "/api/voyages/commit":
             return self._handle_commit(body_bytes)

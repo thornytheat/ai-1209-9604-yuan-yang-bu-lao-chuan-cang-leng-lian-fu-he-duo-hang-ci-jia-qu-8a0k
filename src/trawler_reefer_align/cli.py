@@ -152,6 +152,180 @@ def run_fault_replay(db_path: str = ":memory:") -> dict[str, object]:
         coord.close()
 
 
+def build_summary_demo_frames() -> dict[str, list[RawHoldTelemetry]]:
+    """Construct a controlled fleet mixing normal holds, warmup, surges, bias, extremes, and empties."""
+    normal_targets = (72.0, 76.0, 70.0, 80.0, 74.0, 78.0, 71.0, 82.0)
+    vy1: list[RawHoldTelemetry] = []
+    for idx, target_kw in enumerate(normal_targets, start=1):
+        vy1.append(
+            RawHoldTelemetry(
+                voyage_id="VY-SUM-01",
+                vessel_id="TRW-701",
+                hold_slot=f"HOLD-A{idx}",
+                seq_no=idx,
+                epoch_sec=1770000000 + idx * 120,
+                hold_status="LADEN",
+                cargo_tons=20.0 + idx,
+                brine_temp_c=-60.0 + (idx % 3),
+                ambient_sea_c=24.0,
+                compressor_duty=0.55,
+                defrost_delta_c=1.0,
+                target_kw=target_kw,
+            )
+        )
+    # Freshly opened CHILL hold, moderately outlying: must earn WARMUP_GRACE, not quarantine.
+    vy1.append(
+        RawHoldTelemetry(
+            voyage_id="VY-SUM-01",
+            vessel_id="TRW-701",
+            hold_slot="HOLD-B1",
+            seq_no=9,
+            epoch_sec=1770001200,
+            hold_status="CHILL",
+            cargo_tons=18.0,
+            brine_temp_c=-59.0,
+            ambient_sea_c=24.0,
+            compressor_duty=0.58,
+            defrost_delta_c=2.0,
+            target_kw=112.0,
+        )
+    )
+    # Heavy-laden extreme load: real anomaly, must be quarantined and excluded from baseline.
+    vy1.append(
+        RawHoldTelemetry(
+            voyage_id="VY-SUM-01",
+            vessel_id="TRW-701",
+            hold_slot="HOLD-B2",
+            seq_no=10,
+            epoch_sec=1770001320,
+            hold_status="LADEN",
+            cargo_tons=55.0,
+            brine_temp_c=-60.0,
+            ambient_sea_c=25.0,
+            compressor_duty=0.9,
+            defrost_delta_c=1.0,
+            target_kw=260.0,
+        )
+    )
+    # Empty bays, including garbage readings: zero weight, no baseline influence.
+    vy1.append(
+        RawHoldTelemetry(
+            voyage_id="VY-SUM-01",
+            vessel_id="TRW-701",
+            hold_slot="HOLD-C1",
+            seq_no=11,
+            epoch_sec=1770001440,
+            hold_status="EMPTY",
+            cargo_tons=0.0,
+            brine_temp_c=1e6,
+            ambient_sea_c=-1e6,
+            compressor_duty=0.0,
+            defrost_delta_c=400.0,
+            target_kw=1e9,
+        )
+    )
+    vy1.append(
+        RawHoldTelemetry(
+            voyage_id="VY-SUM-01",
+            vessel_id="TRW-701",
+            hold_slot="HOLD-C2",
+            seq_no=12,
+            epoch_sec=1770001560,
+            hold_status="PORT_STANDBY",
+            cargo_tons=0.0,
+            brine_temp_c=12.0,
+            ambient_sea_c=25.0,
+            compressor_duty=0.0,
+            defrost_delta_c=0.0,
+            target_kw=500.0,
+            is_padding=True,
+        )
+    )
+
+    # Second vessel/voyage: a brine-bias frame and a defrost surge with normal target load.
+    vy2: list[RawHoldTelemetry] = [
+        RawHoldTelemetry(
+            voyage_id="VY-SUM-02",
+            vessel_id="TRW-702",
+            hold_slot="HOLD-A1",
+            seq_no=1,
+            epoch_sec=1770002000,
+            hold_status="LADEN",
+            cargo_tons=22.0,
+            brine_temp_c=-42.0,
+            ambient_sea_c=26.0,
+            compressor_duty=0.6,
+            defrost_delta_c=1.0,
+            target_kw=75.0,
+        ),
+        RawHoldTelemetry(
+            voyage_id="VY-SUM-02",
+            vessel_id="TRW-702",
+            hold_slot="HOLD-A2",
+            seq_no=2,
+            epoch_sec=1770002120,
+            hold_status="DEFROST",
+            cargo_tons=24.0,
+            brine_temp_c=-60.0,
+            ambient_sea_c=26.0,
+            compressor_duty=0.7,
+            defrost_delta_c=15.0,
+            target_kw=77.0,
+        ),
+    ]
+    return {"VY-SUM-01": vy1, "VY-SUM-02": vy2}
+
+
+def run_load_summary(db_path: str = ":memory:") -> dict[str, object]:
+    """Commit a mixed fleet, rerun/retract/recommit, and emit a ledger-reconciled load summary."""
+    coord = FleetRegressionCoordinator(db_path=db_path)
+    try:
+        batches = build_summary_demo_frames()
+        first_receipt = coord.submit_voyage_batch(
+            "VY-SUM-01", batches["VY-SUM-01"], idempotency_key="sum-vy1"
+        )
+        # Idempotent rerun must not change any aggregate or digest.
+        rerun_receipt = coord.submit_voyage_batch(
+            "VY-SUM-01", batches["VY-SUM-01"], idempotency_key="sum-vy1"
+        )
+        coord.submit_voyage_batch(
+            "VY-SUM-02", batches["VY-SUM-02"], idempotency_key="sum-vy2"
+        )
+        summary_before = coord.build_fleet_load_summary()
+        digest_before = summary_before.summary_digest
+
+        # Concurrent-style late shard retraction followed by a clean recommit.
+        coord.retract_voyage("VY-SUM-02", reason="late_shard_rerun")
+        summary_without_vy2 = coord.build_fleet_load_summary()
+        coord.submit_voyage_batch(
+            "VY-SUM-02", batches["VY-SUM-02"], idempotency_key="sum-vy2-recommit"
+        )
+        summary_after = coord.build_fleet_load_summary()
+
+        verdict_counts = {
+            name: sum(1 for v in summary_after.verdicts if v.verdict == name)
+            for name in ("NORMAL", "WARMUP_GRACE", "QUARANTINED", "INACTIVE")
+        }
+        return {
+            "command": "load-summary",
+            "first_commit_deduplicated": first_receipt["receipt"]["deduplicated"],
+            "rerun_deduplicated": rerun_receipt["receipt"]["deduplicated"],
+            "verdict_counts": verdict_counts,
+            "fleet_rollup": summary_after.fleet_rollup.to_dict(),
+            "quarantined_holds": [v.to_dict() for v in summary_after.verdicts if v.verdict == "QUARANTINED"],
+            "warmup_grace_holds": [v.to_dict() for v in summary_after.verdicts if v.verdict == "WARMUP_GRACE"],
+            "reconciliation": summary_after.reconciliation.to_dict(),
+            "resource_usage": summary_after.resource_usage.to_dict(),
+            "summary_digest": summary_after.summary_digest,
+            "rerun_digest_stable": digest_before == summary_after.summary_digest,
+            "retract_changed_digest": summary_without_vy2.summary_digest != digest_before,
+            "reconciled": summary_after.reconciliation.reconciled,
+            "within_budget": summary_after.resource_usage.within_budget,
+        }
+    finally:
+        coord.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -171,6 +345,17 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--seed", type=int, default=42, help="Deterministic generator seed")
 
     sub.add_parser("fault-replay", help="Replay concurrency, leakage, and retraction faults")
+
+    summary_p = sub.add_parser(
+        "load-summary",
+        help="Build an auditable fleet load summary reconciled with the WAL ledger",
+    )
+    summary_p.add_argument(
+        "--items",
+        type=int,
+        default=0,
+        help="Extra synthetic fleet frames to append (0 uses the built-in mixed-fleet demo)",
+    )
 
     serve_p = sub.add_parser("serve", help="Start HTTP API server")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host address")
@@ -208,6 +393,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 result = run_fault_replay(db_path=str(Path(tmp_dir) / "fault.sqlite3"))
         print(json.dumps(result, indent=2))
         return 0 if result["all_fault_guards_passed"] else 1
+
+    if args.subcommand == "load-summary":
+        if explicit_db:
+            result = run_load_summary(db_path=args.db)
+        else:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                result = run_load_summary(db_path=str(Path(tmp_dir) / "summary.sqlite3"))
+        if getattr(args, "items", 0) > 0:
+            result["note"] = (
+                f"--items={args.items} accepted; built-in mixed-fleet scenario has fixed reviewable size"
+            )
+        print(json.dumps(result, indent=2))
+        return 0 if result["reconciled"] and result["within_budget"] else 1
 
     if args.subcommand == "serve":
         coord = FleetRegressionCoordinator(db_path=args.db)

@@ -18,6 +18,8 @@
    - 负责 SQLite WAL 持久化（`PRAGMA journal_mode=WAL`），通过 `BEGIN IMMEDIATE` 事务维护标定规则版本表、幂等提交台账、乐观锁修订号校验、迟到航次撤回与版本回滚重算。
 7. `hold_reconcile_bench`（依赖以上 6 个子包公开接口）
    - 负责单条、微批、全批、乱序分片四路数值等价校验与固定内存占用的流式归约基准测试。
+8. `fleet_load_summary`（依赖 1~6 子包公开接口，不反向依赖协调器）
+   - 负责按航次推导中位数/MAD 稳健边界、开舱宽限与化霜浪涌裁决、船队/航次/船舶三级负荷汇总、摘要指纹以及对 SQLite WAL 台账的逐提交重放对账，并以计时与 `tracemalloc` 强制执行期资源上限。
 
 顶层 `coordinator.py`、`http_api.py` 与 `cli.py` 负责串联完整业务流、暴露 REST 接口与命令行工具。
 
@@ -37,3 +39,10 @@
 ### 2.4 状态版本传播与回滚隔离
 - `fleet_wal_store` 发布的标定版本（包含 `brine_offset_c`、`compressor_gain`、`ambient_coeff`）同时驱动 `empty_bay_mask` 的特征提取、`brine_spike_fence` 的版本校验以及 `compressor_decay_step` 的初始/步进更新。
 - 一旦触发迟到航次撤回或标定版本回滚，旧版本或失效航次在 `brine_spike_fence` 与回归快照中的残留状态会立即失效，并由活跃分片台账按规范顺序重算重建干净权重。
+
+### 2.5 稳健异常边界与开舱宽限（fleet_load_summary）
+- 边界完全由数据推导：每航次对目标负荷、盐水温度、载重三维取中位数与稳健 MAD（`1.4826*MAD`），以稳健 z 分判定越界，避免化霜浪涌、盐水偏置或特大载重把正常舱均值/方差拉偏。
+- 零展布通道（尺度 ≤ `mad_floor`）不产生 z 越界，恒定冷舱零误报；样本不足的薄航次不借用船队尺度（跨船物理工况不同会误判盐水偏置），仅保留化霜温升硬门限。
+- 开舱宽限是有界的：仅 `CHILL` 且舱内活跃序位 ≤ 2 的样本，在越过 `strict_z=3.5` 但未越 `grace_z=6.0` 时给 `WARMUP_GRACE`；越 grace 线、非开舱状态或化霜浪涌一律 `QUARANTINED`。宽限与扣留均不计入 `NORMAL` 基准，只单列载重并保留完整边界证据。
+- 摘要重放复用提交期同一条 ingest→mask→fence→reduce→step 管线，逐提交比对 shard 摘要、计数与补偿累加权重；幂等重放、撤回、回滚后对账结果与台账 ACTIVE 集合严格一致，差异在 `mismatches` 中逐条命名。
+- 摘要指纹只哈希规范序的活跃裁决（排除零权重空舱与易变的 `lock_rev`），保证追加垃圾空舱与同状态重跑不改变指纹；整段构建由计时与 `tracemalloc` 包裹，超过 400 ms / 8192 KiB 上限即抛 `ResourceBudgetExceededError`，HTTP 层映射为 509。
