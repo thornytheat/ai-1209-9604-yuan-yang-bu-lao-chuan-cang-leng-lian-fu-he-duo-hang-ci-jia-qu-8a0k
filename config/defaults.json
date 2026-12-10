@@ -1,0 +1,35 @@
+{
+  "service": {
+    "host": "0.0.0.0",
+    "port": 8000,
+    "db_path": ":memory:"
+  },
+  "ingest": {
+    "missing_sentinels": [-999.0, -9999.0, -32768.0],
+    "min_cargo_tons": 0.0,
+    "max_hold_temp_c": 35.0,
+    "min_hold_temp_c": -80.0
+  },
+  "mask": {
+    "std_floor": 1e-9,
+    "scale_norm_threshold": 1e12,
+    "feature_count": 4
+  },
+  "optimizer": {
+    "base_lr": 0.05,
+    "decay_rate": 0.08,
+    "l2_penalty": 0.001,
+    "max_grad_norm": 4.0
+  },
+  "fence": {
+    "defrost_delta_c": 12.0,
+    "surge_huber_delta": 3.5,
+    "attenuation_factor": 0.25
+  },
+  "calibration_defaults": {
+    "version": "cal-v1",
+    "brine_offset_c": -60.0,
+    "compressor_gain": 1.0,
+    "ambient_coeff": 0.35
+  }
+}

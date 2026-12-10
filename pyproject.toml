@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trawler_reefer_align"
+version = "0.1.0"
+description = "Pelagic trawler cold-chain hold thermal load batch regression with empty-bay zero contribution and WAL calibration ledger."
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.unittest]
+start-directory = "tests"
+pattern = "test_*.py"
